@@ -120,7 +120,39 @@ Band n79 @ 30 kHz uses SSB **Type C** → start symbol `symbol_ssb_AC[0] = **2**
 | kSSB / offsetToPointA | 20 RB SSB block placement |
 | Beam | 1×1 (`dig_bf_interfaces = 1`) |
 
-**On air:** SSB occupies **symbols 2–5**, **20 RB** (~240 subcarriers) at configured offset (Keysight profile: ~RB offset 31).
+**On air:** SSB occupies **symbols 2–5**, **20 RB** (~240 subcarriers).
+
+**Frequency on μ=1 CRB grid** (Point A `717388`, SSB `718000`):
+
+| Parameter | Value |
+|-----------|-------|
+| `offsetToPointA` (15 kHz units) | **30** (Keysight SS/PBCH shows **RB offset 31** — same quantity, 15 kHz SCS) |
+| `k_SSB` | **12** → **0** in Keysight MIB (`SsbSubcarrierOffset=0`) |
+| SSB start CRB @ 30 kHz | **CRB 15** (`prb_offset = offsetToPointA >> 1`) |
+| SSB CRB span | **15–34** (20 RB, 240 SC) |
+
+> **Do not** use Keysight `RBOffset=31` directly as the μ=1 rate-match RB index. Rate-match and overlap math use **CRB 15:34**.
+
+**Per-symbol SSB content** (DU PHY, `ssb_start_symbol = 2`):
+
+| Slot sym | SSB block sym | DU PHY (`nr_pss.c`, `nr_sss.c`, `nr_pbch.c`) |
+|----------|---------------|-----------------------------------------------|
+| **2** | 0 | **PSS** (`l = ssb_start_symbol`) |
+| **3** | 1 | **PBCH + PBCH DMRS** |
+| **4** | 2 | **SSS + PBCH + PBCH DMRS** |
+| **5** | 3 | **PBCH + PBCH DMRS** |
+
+PHY maps **4 consecutive symbols** (`SL_to_bitmap(ssb_start_symbol, 4)` in `phy_procedures_nr_gNB.c`).
+
+**VSA** (`LG-i79A_20MHz_01_SSB_3.scp` / `keysight_band79_51prb_mcs27_1x1.xml`):
+
+| Parameter | Value | Matches DU? |
+|-----------|-------|-------------|
+| `SSBlockPattern` | Case C | ✓ |
+| `SSB30KSymbolIndex` | Option1 | ✓ → sym **2–5** |
+| `SSBActiveIndex` | 0 | ✓ (`ssb_PositionsInBurst_Bitmap=0x1`) |
+| `SSBPeriod` | OneFrame (10 ms) | ✓ (`ssb_periodicityServingCell=1`) |
+| `HalfFrameIndex` | 0 | ✓ (SSB only in slots 0–9) |
 
 ---
 
@@ -150,10 +182,10 @@ if (!is_xlsch_in_slot(dlsch_slot_bitmap, dlsch_slot_modval, slot_period))
 
 **SSB rate-match on slot 0** (`--phytest-ssb-rate-match 1`):
 
-1. `phytest_is_ssb_slot()` — uses **absolute** slot index (not TDD period slot)
-2. `phytest_ssb_overlap_re()` — overlap with SSB region (~**960 RE** typical)
-3. Reduced TBS vs full slot (~54296 B → smaller on SSB slots)
-4. PHY punctures PDSCH REs in `nr_dlsch.c` (`OAI_PHYTEST_SSB_RATE_MATCH`)
+1. `phytest_is_ssb_slot()` — **absolute** half-frame slot (`rel_slot < 10` when `ssb_periodicityServingCell=1`)
+2. `phytest_ssb_overlap_re()` — sym **2–5** on CRB **15–34** → **960 RE** (4 sym × 240 SC)
+3. TBS: full **54296 bits** → rate-matched **47112 bits** (`nr_compute_tbs_from_re`, `nb_re -= 960`)
+4. PHY punctures PDSCH REs in `nr_dlsch.c` when `ssb_sym_start ≤ l < ssb_sym_start + 4` (sym **2–5**)
 
 Outputs: `NFAPI_NR_DL_TTI_PDSCH_PDU_TYPE` + transport block in `TX_data_request`.
 
@@ -212,14 +244,15 @@ Legend:
   CSI-RS    = (none)
 ```
 
-**Frequency layout (conceptual):**
+**Frequency layout (μ=1 CRB, 51 PRB BWP):**
 
 ```
-Point A ───────────────────────────────────────────────────────►
-         |← 51 PRB BWP (4760.82 MHz area) →|
-                    |← ~20 RB SSB @ ~RB31 →|
-                              4770 MHz center
+CRB:  0         15──────────34              50
+      |← PDSCH only →|← SSB 20 RB →|← PDSCH only →|
+      Point A (4760.82 MHz)              4770 MHz (SSB center)
 ```
+
+Keysight SS/PBCH tab **RB Offset by 15 kHz SCS = 31** is `offsetToPointA` (≈30), **not** CRB 31 on the 30 kHz grid.
 
 ---
 
@@ -246,12 +279,14 @@ In DDSUU, **period slot 0** maps to **four** frame slots per 20-slot frame:
 
 | Frame slot | Period slot | SSB? | PDSCH (`--D 7`)? | TBS / notes |
 |------------|-------------|------|------------------|-------------|
-| **0** | 0 | **Yes** | Yes | Rate-matched TBS (SSB overlap) |
-| **5** | 0 | **No** | Yes | Full TBS (~54296 B) |
-| **10** | 0 | **Yes** | Yes | Rate-matched TBS |
-| **15** | 0 | **No** | Yes | Full TBS |
+| **0** | 0 | **Yes** (sym 2–5) | Yes | Rate-matched TBS **47112 bits** |
+| **5** | 0 | **No** | Yes | Full TBS **54296 bits** |
+| **10** | 0 | **No** | Yes | Full TBS **54296 bits** |
+| **15** | 0 | **No** | Yes | Full TBS **54296 bits** |
 
-`phytest_is_ssb_slot()` uses **absolute** half-frame slot (`rel_slot`), not `slot % 5`. Slots 5 and 15 share `period_slot=0` but carry **no SSB** — important for VSA slot-to-slot EVM comparison.
+With `ssb_periodicityServingCell=1` (10 ms), SSB is scheduled only in the **first half-frame** (`slot < 10`). `phytest_is_ssb_slot()` returns false for `rel_slot ≥ 10`, so **slot 10 does not carry SSB** even though it shares `period_slot=0` in DDSUU.
+
+`phytest_is_ssb_slot()` uses **absolute** half-frame slot (`rel_slot`), not `slot % 5`. Only **frame slot 0** (among period-slot-0 frames) has SSB for `SSBActiveIndex=0`.
 
 ---
 
@@ -259,7 +294,7 @@ In DDSUU, **period slot 0** maps to **four** frame slots per 20-slot frame:
 
 | Signal | Present? | Symbols | RBs | Notes |
 |--------|------------|---------|-----|-------|
-| **SSB/PBCH/MIB** | Yes (frames 0,10,20…) | 2–5 | 20 | PCI=1, 4770 MHz |
+| **SSB/PBCH/MIB** | Yes (frame slot **0** only) | 2–5 | CRB 15–34 | PCI=1, 4770 MHz |
 | **PDSCH (0x1234)** | Yes | 1–13 | 51 | MCS 27, 256-QAM |
 | **PDCCH/DCI** | No | — | — | `--phytest-no-pdcch 1` |
 | **SIB1 PDSCH** | Usually no | — | — | Typically slot 1 |
@@ -274,17 +309,65 @@ In DDSUU, **period slot 0** maps to **four** frame slots per 20-slot frame:
 
 | Frame slot | Period | Type | SSB? | PDSCH? | PDSCH symbols |
 |------------|--------|------|------|--------|---------------|
-| 0, 5, 10, 15 | 0 | D | 0,10 only | Yes | 1–13 |
+| 0, 5, 10, 15 | 0 | D | **0 only** | Yes | 1–13 |
 | 1, 6, 11, 16 | 1 | D | No | Yes | 1–13 |
 | 2, 7, 12, 17 | 2 | S (mixed) | No | Yes | **1–9** (TDA mixed) |
 | 3, 8, 13, 18 | 3 | U | No | No | — |
 | 4, 9, 14, 19 | 4 | U | No | No | — |
 
-VSA profiles in `configs/vsa/keysight_band79_51prb_mcs27_1x1.xml`:
+VSA profiles in `configs/vsa/keysight_band79_51prb_mcs27_1x1.xml` (same as `LG-i79A_20MHz_01_SSB_3.scp`):
 
-- `DL-SCH1_D` — slots **1,5,6,10,11,15,16** (full DL TBS 54296; **slot 0 excluded**)
-- `DL-SCH1_S` — slots 2,7,12,17 (mixed TBS)
-- `DL-SCH1_D_SSB` — slot 0 only (rate-match + reduced TBS; use with `--D 7` on SSB frames)
+| Profile | Slots | PDSCH sym | TBS (bits) | Rate-match |
+|---------|-------|-----------|------------|------------|
+| `DL-SCH1_D` | 1,5,6,10,11,15,16 | 1–13 | 54296 | Off |
+| `DL-SCH1_D_SSB` | **0** | 1–13 | **47112** | **On** — CRB **15:34**, sym **2–5** |
+| `DL-SCH1_S` | 2,7,12,17 | 1–9 | 35856 | Off |
+
+`DL-SCH1_D_SSB` rate-match pattern (corrected 2026-06-22):
+
+```xml
+<RBIndexStr>15:34</RBIndexStr>
+<RBBitmap>000000000000000111111111111111111110000000000000000</RBBitmap>
+<SymbolBitmap>00111100000000</SymbolBitmap>   <!-- MSB = sym 0 → sym 2,3,4,5 -->
+<TransportBlockSize>47112</TransportBlockSize>
+```
+
+UCI / UL-SCH: disabled; UL slots only (`3,4,8,9,13,14,18,19`) — **not** slot 0.
+
+---
+
+## 9. SSB symbols — DU transmit vs VSA receive (slot 0)
+
+### 9.1 Slot and symbol window
+
+| Item | DU | VSA (`SSB_3.scp`) |
+|------|-----|-------------------|
+| SSB frame slot | **0** (every 10 ms) | SS/PBCH on slot **0** |
+| SSB OFDM symbols | **2, 3, 4, 5** | Case C Option1 → **2–5** |
+| Symbol 0 | Empty (no PDSCH) | Not part of SSB |
+| Symbol 1 | PDSCH data | PDSCH (no SSB overlap) |
+| Symbols 6–13 | PDSCH data | PDSCH (sym 13 = last data) |
+
+### 9.2 Slot 0 symbol map (aligned)
+
+```
+Sym:  0    1    2       3       4       5       6-12    13
+      |    |    |       |       |       |       |       |
+      emp  PDSCH PSS    PBCH    SSS+    PBCH    PDSCH   PDSCH
+                +DMRS   +PBCH   +DMRS   +DMRS   data    data
+                [-------- SSB + rate-match (CRB 15-34) --------]
+```
+
+### 9.3 Source references (SSB symbols)
+
+| File | Role |
+|------|------|
+| `nr_mac_common.c` | `get_ssb_start_symbol()` → `symbol_ssb_AC[0]=2` (band 79, Case C) |
+| `nr_parms.c` | `nr_get_ssb_start_symbol()` — PHY absolute symbol index |
+| `gNB_scheduler_bch.c` | `schedule_nr_mib()` — SSB PDU when `ssb_start_symbol/14 == rel_slot` |
+| `phy_procedures_nr_gNB.c` | `nr_common_signal_procedures()` — 4-symbol SSB TX |
+| `nr_pss.c` / `nr_sss.c` / `nr_pbch.c` | PSS sym 2, SSS sym 4, PBCH/DMRS sym 3–5 |
+| `gNB_scheduler_phytest.c` | `phytest_ssb_overlap_re()` — punch sym 2–5, CRB 15–34 |
 
 ---
 
@@ -351,16 +434,22 @@ Slot **0 is excluded**. If VSA demods slot 0 with `DL-SCH1_D` (or auto wrong pro
 
 - TBS = 54296 but DU sends **rate-matched smaller TBS** on SSB slots → EVM blow-up on **symbols 2–5** (matches screenshot spike).
 
-#### B. Phantom **UL** channels on slot 0
+#### B. UL channels — fixed in current XML (no slot 0)
 
-| Channel | SlotIndexStr | Symbols | Problem |
-|---------|--------------|---------|---------|
-| **UCI1** | `0` | **13 only** (`FirstSymbol=13`) | Expects **PUCCH/UCI** on DL slot 0 sym 13 |
-| **UL-SCH1** | `0:19` | **0–13** (full slot) | Expects **PUSCH** on all slots including DL |
+| Channel | SlotIndexStr | Status |
+|---------|--------------|--------|
+| **UCI1** | `3,4,8,9,13,14,18,19` | **Disabled** — UL slots only |
+| **UL-SCH1** | UL slots only | **Disabled** |
 
-OAI phy-test on slot 0 transmits **PDSCH 256-QAM on symbol 13**, not PUCCH or PUSCH. If VSA enables **UCI1** or **UL-SCH1**, symbol 13 on slot 0 is misinterpreted → localized EVM error at **symbol 13**.
+Older profiles (`SSB.scp`, `SSB_1.scp`) had **UCI1 on slot 0 sym 13** — wrong for DL phy-test. Current `SSB_3.scp` / `keysight_band79_51prb_mcs27_1x1.xml` does **not** schedule UCI on slot 0.
 
-#### C. SSB auto-detect off
+OAI phy-test on slot 0 sym 13 transmits **PDSCH 256-QAM data**, not PUCCH/PUSCH.
+
+#### C. Rate-match RB range — was wrong, now fixed
+
+Earlier `DL-SCH1_D_SSB` used `RBIndexStr 31:50` (confused Keysight 15 kHz RB offset with μ=1 CRB). Correct value: **CRB 15:34** (matches DU `phytest_ssb_overlap_re()` and Keysight Signal Studio grid).
+
+#### D. SSB auto-detect off
 
 Screenshot: **SSB / PDCCH / PDSCH Auto Detect = Off**. Manual channel profile must match exactly; any mismatch on slot 0 hits symbols 2–5 hardest.
 
@@ -375,52 +464,150 @@ Sym:  0    1    2    3    4    5    6   ...   11   12   13
                                     (DMRS@2,7,11)
 
 OAI TX on sym 13:  PDSCH 256-QAM (51 PRB)  ✓
-VSA UCI1 on sym 13: expects UL PUCCH      ✗ conflict
-VSA UL-SCH1:       expects PUSCH entire slot ✗ conflict
+VSA DL-SCH1_D_SSB: PDSCH sym 1-13, rate-match 2-5  ✓
+VSA UCI1 (old profiles): UL PUCCH on slot 0  ✗ — removed in SSB_3
 ```
 
 ### 10.5 Recommended VSA setup (fix EVM)
 
-1. **Disable** or remove for DL-only phy-test measurement:
-   - `UCI1` (slot 0, sym 13)
-   - `UL-SCH1` (slots 0:19)
-   - `CSI-RS1` (disabled already)
+1. **Import** `LG-i79A_20MHz_01_SSB_3.scp` or `keysight_band79_51prb_mcs27_1x1.xml` (re-import after edits).
 
-2. **Slot 0 PDSCH** (if `--D 7` includes slot 0):
-   - Use **`DL-SCH1_D_SSB`** profile (rate-match enabled, reduced TBS), **or**
-   - Set DU `--D 6` (exclude period slot 0) and use **`DL-SCH1_D`** only on slots 1,5,6,…
+2. **Slot 0** (SSB + PDSCH with `--D 7`):
+   - Enable **`DL-SCH1_D_SSB`** (rate-match CRB 15:34, sym 2–5, TBS **47112**)
+   - Enable **SS/PBCH** (sym 2–5)
+   - Do **not** use `DL-SCH1_D` on slot 0 (wrong TBS 54296)
 
-3. **Per-slot profiles** (match XML intent):
+3. **Other full-DL slots** (1, 5, 6, 10, 11, 15, 16): use **`DL-SCH1_D`**.
 
-   | Slots | VSA profile | DU `--D` |
-   |-------|-------------|----------|
-   | 0, 10 (SSB) | `DL-SCH1_D_SSB` + rate-match | 7 + `--phytest-ssb-rate-match 1` |
-   | 1,5,6,11,15,16 | `DL-SCH1_D` | 7 |
-   | 2,7,12,17 | `DL-SCH1_S` | 7 |
+4. **Mixed slots** (2, 7, 12, 17): use **`DL-SCH1_S`**.
 
-4. **Verify DU log** on slot 0:
+5. **Disable** UCI / UL-SCH for DL-only EVM (already disabled in SSB_3 profile).
+
+6. **Verify DU log** on slot 0:
 
    ```bash
    grep 'SSB rate-match.*overlap_re' /var/log/oai-gnb/du.log | head
    ```
 
-   Match VSA `TransportBlockSize` to log `tbs=` for slot 0.
+   Expect: `overlap_re=960`, `tbs=5889` (bytes) = **47112 bits** in VSA.
 
-5. **Isolate symbol 13**: In VSA, plot EVM for **DL-SCH only**, sym **13 only**, slot **0** — if EVM is good with UCI/UL disabled, root cause was **UCI1/UL-SCH1**, not DU PHY.
+7. **Alternative:** `--D 6` skips period slot 0 → measure only `DL-SCH1_D` slots (no slot 0).
 
-### 10.6 Quick decision tree
+### 10.6 Per-slot profile matrix
+
+| Frame slot | SSB? | VSA profile | DU TBS (bits) |
+|------------|------|-------------|---------------|
+| **0** | Yes | `DL-SCH1_D_SSB` + SS/PBCH | 47112 |
+| 1, 5, 6, 11, 15, 16 | No | `DL-SCH1_D` | 54296 |
+| 10 | No | `DL-SCH1_D` | 54296 |
+| 2, 7, 12, 17 | No | `DL-SCH1_S` | 35856 |
+
+### 10.7 Quick decision tree
 
 ```
 EVM spike on slot 0?
-├─ Spike at sym 2–5  → Wrong TBS / no rate-match on SSB slot (use DL-SCH1_D_SSB)
-├─ Spike at sym 13 only → Disable VSA UCI1 + UL-SCH1 on slot 0
+├─ Spike at sym 2–5  → Wrong rate-match RB (use CRB 15:34, not 31:50) or wrong TBS (use 47112)
+├─ Spike at sym 13 only → Old VSA profile with UCI on slot 0; re-import SSB_3
 ├─ Spike at sym 0      → VSA includes sym 0; OAI leaves sym 0 empty (start sym 1)
-└─ Flat sym 6–13     → DU OK; fix VSA channel list only
+└─ Flat sym 6–13     → DU OK; check VSA uses DL-SCH1_D_SSB on slot 0
 ```
 
 ---
 
-## 11. Source code references
+## 12. DMRS location on DU (vs Keysight VSA)
+
+Verified against OAI source for default phy-test (`--D 7`, MCS 27, 256-QAM, full DL TDA sym **1–13**).
+
+### 12.1 Configuration chain
+
+| Parameter | gNB conf / RRC | VSA (your screenshot) | Match? |
+|-----------|----------------|----------------------|--------|
+| `dmrs_TypeA_Position` | `0` → **pos2** | `DMRS-typeA-pos: 2` | ✓ |
+| `dmrs_AdditionalPosition` | **pos1** (`nr_radio_config.c`) | `DMRS-add-pos: 1` | ✓ |
+| PDSCH mapping | **Type A** | `PDSCH Mapping: Type A` | ✓ |
+| DMRS config | **Type 1** (default, `dmrs_Type=NULL`) | `DMRS Configuration: Type 1` | ✓ |
+| DMRS duration | **Single symbol** (`maxLength=NULL` → 1) | `DMRS Duration: Single Symbol` | ✓ |
+| DCI format (phy-test) | **1_1** (256-QAM patch forces 1_1) | Implicit for MCS 27 / Table 51312 | ✓ |
+| PDSCH symbols | **1–13** (start=1, len=13) | VSA shows **0–13** | **✗ sym 0** |
+
+### 12.2 DMRS symbol positions (computed from `fill_dmrs_mask()`)
+
+Source: `nr_mac_common.c` → `fill_dmrs_mask()`, 38.211 Table 7.4.1.1.2-3 / 38.214 Table 5.1.2.1-1.
+
+**Full DL slot** (TDA: `startSymbol=1`, `NrOfSymbols=13`, mapping Type A):
+
+```
+l0 = 2                          (dmrs_TypeA_Position = pos2)
+ld = startSymbol + NrOfSymbols = 14
+row = ld - 2 = 12
+column = dmrs_AdditionalPosition = 1   (pos1)
+l' from table = 2048  →  bit 11 set
+l0_shift = (1 << 2) = 4               →  bit 2 set
+dl_dmrs_symb_pos = 0x804 = 2052       →  DMRS at symbols 2 and 11
+```
+
+```
+Symbol:  0    1    2    3    4    5    6    7    8    9   10   11   12   13
+         |    |    D    |    |    |    |    |    |    |    |    D    |    |
+              PDSCH  ^DMRS                              PDSCH  ^DMRS  PDSCH
+              data   l0=2                               data   add    data
+              (empty sym 0 on DU — no PDSCH)
+```
+
+**Mixed slot** (TDA: sym **1–9**, `NrOfSymbols=9`, same DMRS config):
+
+```
+ld = 10, row = 8, column = 1  →  l' = 128 | 4 = 132 = 0x84  →  DMRS at symbols 2 and 7
+```
+
+| Slot type | PDSCH symbols (DU) | DMRS symbols (DU) | VSA profile |
+|-----------|-------------------|-------------------|-------------|
+| Full DL (D) | 1–13 | **2, 11** | `DL-SCH1_D` |
+| Mixed (S) | 1–9 | **2, 7** | `DL-SCH1_S` |
+
+### 12.3 DMRS subcarrier positions (frequency)
+
+From `get_dl_dmrs_params()` with **DCI 1_1**, **1 layer**:
+
+- `numDmrsCdmGrpsNoData = 1`
+- `dmrsConfigType = Type 1` → **6 RE/RB** per DMRS symbol
+- Subcarriers within RB: **0, 2, 4, 6, 8, 10** (comb-2 pattern)
+
+Matches Keysight RB resource map (red at SC 0,2,4,6,8,10).
+
+### 12.4 PHY mapping (`nr_dlsch.c`)
+
+`dlDmrsSymbPos` bitmask from MAC is used directly:
+
+```c
+if (rel15->dlDmrsSymbPos & (1 << l_symbol))  // map DMRS on symbols 2 and 11
+```
+
+TBS / RE counting uses `get_num_dmrs(dlDmrsSymbPos) == 2` DMRS occasions × 6 RE/RB.
+
+### 12.5 DU vs VSA — remaining mismatches
+
+| Item | DU | VSA (screenshot) | Impact |
+|------|-----|------------------|--------|
+| **Symbol 0** | Empty (no PDSCH) | Included in DL-SCH1 (sym 0–13) | EVM error on sym 0 if VSA expects data |
+| **Symbol 13** | PDSCH **data only** (no DMRS) | Same in RB map | OK if profile aligned |
+| **Slot 0 + SSB** | Rate-match sym 2–5, CRB 15–34, TBS 47112 bits | `DL-SCH1_D_SSB` (fixed RB) | EVM spike sym 2–5 if RB 31:50 or TBS 54296 |
+
+**Conclusion:** DMRS **time** (sym 2, 11) and **frequency** (Type 1, 6 RE) on the DU **match** Keysight. The main alignment gaps are **symbol 0** (DU empty vs VSA included) and **slot 0 SSB** (rate-match / TBS), not DMRS position.
+
+### 12.5 Source references
+
+| File | Function |
+|------|----------|
+| `nr_radio_config.c` | `dmrs_AdditionalPosition = pos1`, TDA sym 1–13 |
+| `gNB_scheduler_primitives.c` | `get_dl_dmrs_params()`, forces DCI 1_1 in phy-test |
+| `nr_mac_common.c` | `fill_dmrs_mask()`, Table 7.4.1.1.2-3 |
+| `gNB_scheduler_dlsch.c` | `pdsch_pdu->dlDmrsSymbPos` |
+| `nr_dlsch.c` | DMRS RE mapping + SSB puncturing |
+
+---
+
+## 13. Source code references
 
 | File | Role |
 |------|------|
@@ -430,8 +617,13 @@ EVM spike on slot 0?
 | `phy_procedures_nr_gNB.c` | `phy_procedures_gNB_TX()` — SSB + PDSCH generation |
 | `nr_dlsch.c` | PDSCH encoding; SSB RE puncturing |
 | `nr_mac_common.c` | `get_ssb_start_symbol()` |
-| `oran-init.c` / `oaioran.c` | FHI 7.2 xRAN TX to O-RU |
+| `nr_pss.c` / `nr_sss.c` / `nr_pbch.c` | PSS/SSS/PBCH symbol mapping |
+| `configs/vsa/LG-i79A_20MHz_01_SSB_3.scp` | VSA channel profile (mirror of keysight XML) |
 
 ---
 
-*Created 2026-06-22 — OAI DU phy-test slot 0 analysis for Band n79 DDSUU default config. §10 added: symbol 13 / VSA EVM investigation.*
+*Created 2026-06-22 — OAI DU phy-test slot 0 analysis for Band n79 DDSUU default config.*
+
+*Updates:*
+- *§10: symbol 13 / VSA EVM investigation*
+- *§9: SSB symbols DU vs VSA; §3.1 CRB 15–34; §6 slot 10 no SSB; `DL-SCH1_D_SSB` rate-match fix (CRB 15:34, TBS 47112)*
