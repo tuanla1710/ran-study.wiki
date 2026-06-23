@@ -282,13 +282,145 @@ In DDSUU, **period slot 0** maps to **four** frame slots per 20-slot frame:
 
 VSA profiles in `configs/vsa/keysight_band79_51prb_mcs27_1x1.xml`:
 
-- `DL-SCH1_D` — slots 0,1,5,6,10,11,15,16 (full DL TBS)
+- `DL-SCH1_D` — slots **1,5,6,10,11,15,16** (full DL TBS 54296; **slot 0 excluded**)
 - `DL-SCH1_S` — slots 2,7,12,17 (mixed TBS)
-- `DL-SCH1_D_SSB` — slot 0 only (rate-match + reduced TBS)
+- `DL-SCH1_D_SSB` — slot 0 only (rate-match + reduced TBS; use with `--D 7` on SSB frames)
 
 ---
 
-## 9. Source code references
+## 10. Slot 0 / Symbol 13 — EVM issue analysis
+
+Analysis of Keysight **5G NR Modulation Analysis** EVM vs symbol (Band n79, DDSUU, `--D 7`, MCS 27) and the reported **slot 0 symbol 13** problem.
+
+### 10.1 What the VSA screenshot shows
+
+| Panel | Observation |
+|-------|-------------|
+| IQ constellation | Clean **256-QAM** grid → bulk PDSCH is correct |
+| RMS EVM vs symbol | **Large spike at measurement start** (symbols ~0–5), then ~1–2% RMS |
+| Error summary | RMS **1.64%**, Peak **10.88%**, sync on **SS Block** |
+
+The dominant spike in **RMS Error Vector Time** is at the **beginning of the capture** (first ~5 OFDM symbols of the demodulated channel), **not** at relative symbol index 13 within a normal DL slot.
+
+Map to NR slot 0:
+
+| Relative symbol (0–13) | OAI content | Typical EVM impact |
+|------------------------|-------------|-------------------|
+| **0** | Empty (no PDSCH; TDA starts sym 1) | High if VSA expects data |
+| **1** | PDSCH data start | OK |
+| **2–5** | **SSB/PBCH** overlaps PDSCH center RBs | **High** if rate-match / TBS wrong |
+| **6–12** | Full PDSCH | Low (~1–2%) |
+| **13** | Last PDSCH symbol (data only) | Should be low if profile correct |
+
+So the visible spike aligns with **symbols 0–5 (SSB region)**, not symbol 13 alone. Peak EVM 10.88% is likely from **SSB overlap** or **wrong channel profile on slot 0**, not from FHI dropping symbol 13.
+
+### 10.2 OAI behaviour at slot 0 symbol 13 (source code)
+
+**MAC TDA** (`nr_radio_config.c` patch): full DL → `startSymbolIndex=1`, `nrOfSymbols=13` → covers symbols **1…13** inclusive.
+
+**SSB rate-match** (`nr_dlsch.c`): puncturing applies only when  
+`ssb_sym_start ≤ l_symbol < ssb_sym_start + 4` (symbols **2–5** for band n79):
+
+```39:40:sources/openairinterface5g-v26.w14/openair1/PHY/NR_TRANSPORT/nr_dlsch.c
+  if (l_symbol < ssb_sym_start || l_symbol >= ssb_sym_start + 4)
+    return 0;
+```
+
+**Symbol 13 is outside the SSB window** → full 51 PRB PDSCH, no SSB puncture, normal RE count for TBS.
+
+**DMRS** (VSA / OAI): Type A **pos2**, `DMRSaddpos=1` → DMRS on symbols **2, 7, 11** (not 13). Symbol 13 is **data-only**; channel estimate extrapolation may add slight EVM rise at slot end, but not 10% peak.
+
+**FHI 7.2** (`oaioran.c`): symbol 13 is transmitted like any other DL symbol (`sym_idx` 0…13 loop, no special case).
+
+**Conclusion (DU side):** No known OAI bug that corrupts **only** symbol 13 on slot 0. Symbol 13 should carry valid 256-QAM PDSCH.
+
+### 10.3 VSA / Keysight profile conflicts (root cause)
+
+The Signal Studio XML (`keysight_band79_51prb_mcs27_1x1.xml`) has channels that **conflict** with OAI phy-test on slot 0:
+
+#### A. `DL-SCH1_D` does not include slot 0
+
+```xml
+<SlotIndexStr>1,5,6,10,11,15,16</SlotIndexStr>
+<FirstSymbol>1</FirstSymbol>
+<LastSymbol>13</LastSymbol>
+<TransportBlockSize>54296</TransportBlockSize>
+```
+
+Slot **0 is excluded**. If VSA demods slot 0 with `DL-SCH1_D` (or auto wrong profile):
+
+- TBS = 54296 but DU sends **rate-matched smaller TBS** on SSB slots → EVM blow-up on **symbols 2–5** (matches screenshot spike).
+
+#### B. Phantom **UL** channels on slot 0
+
+| Channel | SlotIndexStr | Symbols | Problem |
+|---------|--------------|---------|---------|
+| **UCI1** | `0` | **13 only** (`FirstSymbol=13`) | Expects **PUCCH/UCI** on DL slot 0 sym 13 |
+| **UL-SCH1** | `0:19` | **0–13** (full slot) | Expects **PUSCH** on all slots including DL |
+
+OAI phy-test on slot 0 transmits **PDSCH 256-QAM on symbol 13**, not PUCCH or PUSCH. If VSA enables **UCI1** or **UL-SCH1**, symbol 13 on slot 0 is misinterpreted → localized EVM error at **symbol 13**.
+
+#### C. SSB auto-detect off
+
+Screenshot: **SSB / PDCCH / PDSCH Auto Detect = Off**. Manual channel profile must match exactly; any mismatch on slot 0 hits symbols 2–5 hardest.
+
+### 10.4 Symbol 13 slot diagram (OAI vs VSA)
+
+```
+Slot 0 (DL) — symbol index:
+
+Sym:  0    1    2    3    4    5    6   ...   11   12   13
+      |    |    [---- SSB/PBCH ----]    |    ...  DMRS  |  PDSCH
+      empty PDSCH  punctured PDSCH       full PDSCH      last data sym
+                                    (DMRS@2,7,11)
+
+OAI TX on sym 13:  PDSCH 256-QAM (51 PRB)  ✓
+VSA UCI1 on sym 13: expects UL PUCCH      ✗ conflict
+VSA UL-SCH1:       expects PUSCH entire slot ✗ conflict
+```
+
+### 10.5 Recommended VSA setup (fix EVM)
+
+1. **Disable** or remove for DL-only phy-test measurement:
+   - `UCI1` (slot 0, sym 13)
+   - `UL-SCH1` (slots 0:19)
+   - `CSI-RS1` (disabled already)
+
+2. **Slot 0 PDSCH** (if `--D 7` includes slot 0):
+   - Use **`DL-SCH1_D_SSB`** profile (rate-match enabled, reduced TBS), **or**
+   - Set DU `--D 6` (exclude period slot 0) and use **`DL-SCH1_D`** only on slots 1,5,6,…
+
+3. **Per-slot profiles** (match XML intent):
+
+   | Slots | VSA profile | DU `--D` |
+   |-------|-------------|----------|
+   | 0, 10 (SSB) | `DL-SCH1_D_SSB` + rate-match | 7 + `--phytest-ssb-rate-match 1` |
+   | 1,5,6,11,15,16 | `DL-SCH1_D` | 7 |
+   | 2,7,12,17 | `DL-SCH1_S` | 7 |
+
+4. **Verify DU log** on slot 0:
+
+   ```bash
+   grep 'SSB rate-match.*overlap_re' /var/log/oai-gnb/du.log | head
+   ```
+
+   Match VSA `TransportBlockSize` to log `tbs=` for slot 0.
+
+5. **Isolate symbol 13**: In VSA, plot EVM for **DL-SCH only**, sym **13 only**, slot **0** — if EVM is good with UCI/UL disabled, root cause was **UCI1/UL-SCH1**, not DU PHY.
+
+### 10.6 Quick decision tree
+
+```
+EVM spike on slot 0?
+├─ Spike at sym 2–5  → Wrong TBS / no rate-match on SSB slot (use DL-SCH1_D_SSB)
+├─ Spike at sym 13 only → Disable VSA UCI1 + UL-SCH1 on slot 0
+├─ Spike at sym 0      → VSA includes sym 0; OAI leaves sym 0 empty (start sym 1)
+└─ Flat sym 6–13     → DU OK; fix VSA channel list only
+```
+
+---
+
+## 11. Source code references
 
 | File | Role |
 |------|------|
@@ -302,4 +434,4 @@ VSA profiles in `configs/vsa/keysight_band79_51prb_mcs27_1x1.xml`:
 
 ---
 
-*Created 2026-06-22 — OAI DU phy-test slot 0 analysis for Band n79 DDSUU default config.*
+*Created 2026-06-22 — OAI DU phy-test slot 0 analysis for Band n79 DDSUU default config. §10 added: symbol 13 / VSA EVM investigation.*
