@@ -1,0 +1,28 @@
+Here’s the explanation in English, including PRB details.
+
+Why len_coreset = 2 for controlResourceSetZero = 0
+For n79 with SCS 30 kHz (FR1, min BW 40 MHz), OAI uses 3GPP Table 13‑6.
+The number of CORESET0 symbols is taken from table_38213_13_6_c3:
+
+table_38213_13_6_c3[0] = 2
+So if:
+
+initialDLBWPcontrolResourceSetZero = 0
+then:
+
+len_coreset = 2
+PRB details (from the same table)
+From table_38213_13_6_c2 and table_38213_13_6_c4:
+
+Number of RBs = 24
+RB offset = 0
+So CORESET0 occupies:
+
+RBs 0–23 (24 PRBs)
+Symbols 0–1 (2 symbols)
+Reference in code:
+
+table_38213_13_6_c2[0] = 24
+table_38213_13_6_c3[0] = 2
+table_38213_13_6_c4[0] = 0
+Meaning: CORESET0 uses 24 PRBs starting at PRB 0 and 2 symbols, so PDCCH occupies symbols 0–1 of the slot.
