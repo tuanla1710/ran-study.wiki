@@ -1,0 +1,13 @@
+SsbSubcarrierOffset is k_SSB. It is derived from the DU’s absoluteFrequencySSB and dl_absoluteFrequencyPointA using the OAI formula (FR1, 30 kHz SCS):
+
+scaled_abs_diff = (SSB_ARFCN - POINTA_ARFCN) / 2
+k_SSB = (scaled_abs_diff % 12) * 2
+With your DU values:
+
+SSB_ARFCN = 717984
+POINTA_ARFCN = 717388
+scaled_abs_diff = (717984 - 717388) / 2 = 596 / 2 = 298
+k_SSB = (298 % 12) * 2 = 10 * 2 = 20
+So the correct value is:
+
+<SsbSubcarrierOffset>20</SsbSubcarrierOffset>
