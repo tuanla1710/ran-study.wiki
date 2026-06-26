@@ -14,6 +14,7 @@
 | **Symptom** | **SIGSEGV** in `nr_dlsch_encoding()` during 100 MHz phy-test (MCS 27, 273 PRB) |
 | **Root cause** | `dlsch->b` / `dlsch->c[]` too small — `nr_segmentation()` needs **C = 38** segments, stock OAI allocated **36–37** |
 | **Fix** | `MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER` **36 → 40** + central helper `nr_gnb_dlsch_num_segments()` |
+| **Memory trade-off** | Pre-alloc worst-case slots → some idle RAM; fix adds ~38 KB/DLSCH at 273 PRB (see §8) |
 | **Not this fix** | 100 MHz **4×4 TTI overload** (`TTI processing delay`, `xran_queue_length`) — separate real-time issue |
 
 **One-line takeaway:** Large-BWP 256-QAM needs more LDPC segment slots than stock OAI reserved; raising MAX to 40 and using one sizing function fixes the encode crash.
@@ -172,7 +173,77 @@ See also: `~/latuan/open5g-100mhz-4x4-issue-summary.md`
 
 ---
 
-## 8. Rebuild and verify
+## 8. Memory overhead — is `a_segments` wasteful?
+
+**Yes, in many cases** — but that is **intentional OAI design** (pre-allocate worst-case at init). The fix only adds a **small** increment on top of stock behavior.
+
+### 8.1 Worst-case alloc vs runtime `C`
+
+OAI does **not** allocate exactly `C` segments per TB at encode time. At gNB init, `new_gNB_dlsch()` reserves **`a_segments`** fixed slots. At encode, `nr_segmentation()` returns the actual **`C`**; only `dlsch->c[0..C−1]` are used — the rest sit idle in RAM.
+
+| Per segment slot | Bytes |
+|------------------|-------|
+| Slot in `dlsch->b` | 1056 |
+| `dlsch->c[r]` workspace | 8448 |
+| **Total per slot** | **~9504** |
+
+LDPC encode loops iterate **`C`**, not `a_segments` — unused slots do not add CPU work per slot.
+
+### 8.2 How much extra does MAX 36 → 40 cost?
+
+**273 PRB, 1 layer (100 MHz MCS 27 worst case):**
+
+| | `a_segments` | Segment RAM* | Runtime `C` | Headroom |
+|---|-------------|--------------|-------------|----------|
+| Stock MAX=36 | 36–37 | ~342 KB | 38 | **Too small → crash** |
+| Fix MAX=40 | 40 | ~380 KB | 38 | ~2 slots (~19 KB unused) |
+
+\* `dlsch->b` + `dlsch->c[]` only; excludes `dlsch->f`.
+
+**Increment from fix:** 4 slots × ~9504 B ≈ **+38 KB per `NR_gNB_DLSCH_t`** (~11% more segment buffer vs MAX=36).
+
+### 8.3 Other scenarios — more waste (mostly pre-existing)
+
+| Scenario | `a_segments` | Typical runtime `C` | Notes |
+|----------|-------------|---------------------|-------|
+| 273 PRB, QPSK MCS 4 | 40 | ~5–10 | Large idle headroom — **same pattern with stock MAX=36** |
+| 273 PRB, short PDSCH (few symbols) | 40 | much smaller | Same |
+| 51 PRB, MCS 27 full slot | 8 | 8 | Tight fit (ceil+1 formula) |
+| 51 PRB, QPSK | 8 | ~2–3 | ~5 idle slots |
+| 273 PRB, 4 TX antennas (`max_layers=4`) | **160** | ~38 per 1-layer TB | 160 slots reserved; each encode uses only ~38 |
+
+The formula `ceil(40 × N_RB / 273) + 1` for `N_RB < 273` adds a deliberate **+1 margin** — may leave one extra unused segment on smaller BW.
+
+### 8.4 Total DU footprint context
+
+Each `NR_gNB_DLSCH_t` also allocates **`dlsch->f`**, which is usually **much larger** than segment buffers:
+
+```
+dlsch->f  ≈  N_RB × 14 sym × 12 SC × 8 × NR_MAX_NB_LAYERS
+273 PRB, 4 layers  →  ~1.4 MB   (vs ~380 KB segment buffers at 40 slots)
+```
+
+OAI allocates **`max_nb_pdsch`** DLSCH structs at init (`nr_init.c` → `MAX_MOBILES_PER_GNB`), **even in phy-test with one fake UE**. That static multiplier dominates RAM — not introduced by this fix.
+
+**Practical impact of segment fix:** a few percent more on segment buffers only; negligible vs full PHY transport allocation and vs DPDK/hugepages on FHI DU.
+
+### 8.5 Runtime impact summary
+
+| Aspect | Effect |
+|--------|--------|
+| **RAM** | Fixed increase at init; **does not grow per slot** |
+| **CPU / encode latency** | Loops use **`C`** only — **no meaningful change** |
+| **Cache** | Slightly larger buffers; minor vs LDPC + modulation cost |
+| **TTI / real-time** | **Unrelated** — does not fix 100 MHz 4×4 overload |
+| **Stability** | **Better** — avoids heap overrun / SIGSEGV |
+
+### 8.6 If RAM optimization were needed (not required for lab)
+
+Dynamic allocation sized to runtime `C` after `nr_segmentation()` would save headroom but requires a larger OAI refactor (upstream has a similar TODO in `defs_gNB.h`: *"can we remove c from NR_gNB_DLSCH_t and put it on the stack?"*). For FHI 7.2 phy-test lab, **fixed worst-case alloc is the right trade-off**.
+
+---
+
+## 9. Rebuild and verify
 
 ### Rebuild
 
@@ -207,7 +278,7 @@ Increase `MAX_NUM_NR_DLSCH_SEGMENTS_PER_LAYER` in `nr_common.h` above runtime `C
 
 ---
 
-## 9. Related source files
+## 10. Related source files
 
 | File | Role |
 |------|------|
@@ -225,7 +296,7 @@ Detailed block comments live in:
 
 ---
 
-## 10. Timeline
+## 11. Timeline
 
 | Date | Change |
 |------|--------|
@@ -233,9 +304,11 @@ Detailed block comments live in:
 | 2026-06-26 | `MAX` 36→40; `nr_gnb_dlsch_num_segments()`; 273 PRB no erroneous down-scale |
 | 2026-06-26 | In-code comments + this document |
 
+| 2026-06-26 | Section 8: memory overhead / runtime impact analysis |
+
 ---
 
-## 11. Quick reference
+## 12. Quick reference
 
 ```
 Stock OAI:  MAX=36  →  273 PRB MCS27 needs C=38  →  CRASH
